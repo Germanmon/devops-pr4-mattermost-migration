@@ -1,6 +1,6 @@
 .env
 legacy/.env
-*.sql
+mattermost_mysql_backup_*.sql
 *.log
 backups/
 .mattermost_migration_completed
