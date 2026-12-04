@@ -1,0 +1,7 @@
+.env
+legacy/.env
+*.sql
+*.log
+backups/
+.mattermost_migration_completed
+mattermost_admin_creds.txt

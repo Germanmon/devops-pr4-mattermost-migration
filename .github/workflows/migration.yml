@@ -1,0 +1,152 @@
+name: Idempotent Mattermost Migration & Upgrade
+
+on:
+  push:
+    branches: [ "migration" ]
+  workflow_dispatch:
+
+env:
+  COMPOSE_FILE: docker-compose.prod.yml
+  MSYS_NO_PATHCONV: "1"
+
+jobs:
+  migrate-and-deploy:
+    runs-on: self-hosted
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # 1. Idempotency check via marker flag file
+      - name: Check Migration Status
+        id: check_status
+        run: |
+          FLAG_FILE="$HOME/.mattermost_migration_completed"
+          if [ -f "$FLAG_FILE" ]; then
+            echo "Database already migrated to PostgreSQL. Skipping backup and data transfer."
+            echo "already_migrated=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Migration marker not found. Full migration required."
+            echo "already_migrated=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 2. Backup legacy MySQL database before migration
+      - name: Backup Legacy MySQL
+        if: steps.check_status.outputs.already_migrated == 'false'
+        env:
+          DB_MYSQL_ROOT_PASSWORD: ${{ secrets.DB_MYSQL_ROOT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          BACKUP_DIR="$HOME/mattermost-backups"
+          mkdir -p "$BACKUP_DIR"
+          BACKUP_PATH="$BACKUP_DIR/mattermost_mysql_backup_${{ github.run_id }}.sql"
+          echo "Creating timestamped backup of legacy MySQL..."
+          if docker ps --format '{{.Names}}' | grep -qx "mattermost-mysql"; then
+            docker exec -e MYSQL_PWD="$DB_MYSQL_ROOT_PASSWORD" mattermost-mysql \
+              mysqldump -u root --single-transaction --routines --triggers mattermost > "$BACKUP_PATH"
+            test -s "$BACKUP_PATH"
+            echo "Backup saved: $BACKUP_PATH ($(wc -c < "$BACKUP_PATH") bytes)"
+          else
+            echo "Error: Legacy MySQL container (mattermost-mysql) is not running!"
+            exit 1
+          fi
+
+      # 3. Start target PostgreSQL 15 container
+      - name: Start Target PostgreSQL
+        if: steps.check_status.outputs.already_migrated == 'false'
+        env:
+          DB_POSTGRES_PASSWORD: ${{ secrets.DB_POSTGRES_PASSWORD }}
+        run: |
+          set -euo pipefail
+          docker compose -f "$COMPOSE_FILE" up -d db-postgres
+          echo "Waiting for PostgreSQL to initialize..."
+          for i in $(seq 1 30); do
+            if docker exec mattermost-postgres pg_isready -U postgres -d mattermost >/dev/null 2>&1; then
+              echo "PostgreSQL is ready."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Error: PostgreSQL did not become ready in time."
+          exit 1
+
+      # 4. Heterogeneous migration MySQL -> PostgreSQL via official mattermost-pgloader
+      - name: Run pgloader (With Schema Drop for Idempotency)
+        if: steps.check_status.outputs.already_migrated == 'false'
+        env:
+          DB_MYSQL_ROOT_PASSWORD: ${{ secrets.DB_MYSQL_ROOT_PASSWORD }}
+          DB_POSTGRES_PASSWORD: ${{ secrets.DB_POSTGRES_PASSWORD }}
+        run: |
+          set -euo pipefail
+          echo "Migrating schema and data from MySQL to PostgreSQL via mattermost-pgloader..."
+          docker run --rm --network=mattermost_network mattermost/mattermost-pgloader:latest pgloader \
+            --with "include drop" \
+            "mysql://root:${DB_MYSQL_ROOT_PASSWORD}@mattermost-mysql/mattermost" \
+            "postgresql://postgres:${DB_POSTGRES_PASSWORD}@mattermost-postgres/mattermost"
+
+          echo "Initializing native Mattermost 9.5 PostgreSQL schema in public..."
+          docker exec mattermost-postgres psql -U postgres -d mattermost -v ON_ERROR_STOP=1 \
+            -c "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public; GRANT ALL ON SCHEMA public TO postgres; GRANT ALL ON SCHEMA public TO public; ALTER DATABASE mattermost SET search_path TO public;"
+
+          docker run --rm --network=mattermost_network \
+            -e MM_SQLSETTINGS_DRIVERNAME=postgres \
+            -e "MM_SQLSETTINGS_DATASOURCE=postgres://postgres:${DB_POSTGRES_PASSWORD}@mattermost-postgres:5432/mattermost?sslmode=disable" \
+            mattermost/mattermost-team-edition:9.5 mattermost db migrate >/dev/null
+
+          echo "Syncing migrated records into native PostgreSQL public schema..."
+          docker exec -i mattermost-postgres psql -U postgres -d mattermost -v ON_ERROR_STOP=1 < scripts/sync_pgloader_to_public.sql
+          echo "Database migration to PostgreSQL completed."
+
+      # 5. Create marker flag file so subsequent runs skip backup & pgloader
+      - name: Mark Migration as Completed
+        if: steps.check_status.outputs.already_migrated == 'false'
+        run: |
+          touch "$HOME/.mattermost_migration_completed"
+          echo "Created idempotency marker: $HOME/.mattermost_migration_completed"
+
+      # 6. Deploy upgraded production stack (Mattermost 12.0.1 + PostgreSQL 15)
+      - name: Deploy Upgraded Stack
+        env:
+          DB_POSTGRES_PASSWORD: ${{ secrets.DB_POSTGRES_PASSWORD }}
+        run: |
+          set -euo pipefail
+          echo "Deploying upgraded Mattermost 12.0.1 stack with --remove-orphans..."
+          docker compose -f "$COMPOSE_FILE" up -d --build --remove-orphans
+          echo "Waiting for Mattermost 12.0.1 to complete internal DB upgrades..."
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:8065/api/v4/system/ping >/dev/null 2>&1; then
+              echo "Mattermost API responded after $((i * 2))s."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Error: Mattermost failed to become ready within 60s."
+          docker compose -f "$COMPOSE_FILE" logs --tail 80
+          exit 1
+
+      # 7. Automated smoke tests & data integrity check
+      - name: Run Health Checks & Verify Data
+        run: |
+          set -euo pipefail
+          echo "Running smoke tests..."
+          PING_RESP=$(curl -fsS http://localhost:8065/api/v4/system/ping)
+          echo "Ping response: $PING_RESP"
+
+          if docker ps --format '{{.Names}}' | grep -qx "mattermost-mysql"; then
+            echo "Error: Legacy mattermost-mysql container is still running!"
+            exit 1
+          fi
+          echo "Verified: legacy mattermost-mysql container removed."
+
+          POST_COUNT=$(docker exec mattermost-postgres psql -U postgres -d mattermost -tAc "SELECT count(*) FROM public.posts WHERE type = '';")
+          echo "Verified: user posts in PostgreSQL = $POST_COUNT"
+          if [ "${POST_COUNT:-0}" -lt 3 ]; then
+            echo "Error: Expected migrated user posts in PostgreSQL, found ${POST_COUNT:-0}"
+            exit 1
+          fi
+
+          docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
+          echo "Mattermost 12.0.1 upgraded successfully and running on PostgreSQL 15!"
